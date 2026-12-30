@@ -1,42 +1,83 @@
 pipeline {
     agent any
 
+    options {
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    triggers { pollSCM('H/5 * * * *') }
+
     environment {
-        COMPOSE_PROJECT_NAME = 'gestion-projets'
+        DH = credentials('dockerhub-creds')   // fournit DH_USR et DH_PSW
     }
 
     stages {
         stage('Checkout') {
+            steps { checkout scm }
+        }
+        stage('MySQL de test') {
             steps {
-                checkout scm
+                sh '''
+                    docker start mysql-db || true
+                    for i in $(seq 1 20); do
+                      docker exec mysql-db mysqladmin ping -h localhost -uroot -proot --silent && exit 0
+                      sleep 3
+                    done
+                    exit 1
+                '''
             }
+        }
+        stage('Build') {
+            steps { dir('backend') { sh 'mvn -B clean compile' } }
+        }
+        stage('Tests') {
+            steps { dir('backend') { sh 'mvn -B test' } }
+        }
+        stage('SonarQube') {
+            steps {
+                dir('backend') {
+                    withSonarQubeEnv('SonarQube') {
+                        sh '''mvn -B clean verify \
+                          org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+                          -Dsonar.projectKey=Gestion-Projets-Backend \
+                          -Dsonar.projectName="Gestion Projets Backend"'''
+                    }
+                }
+            }
+        }
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+        stage('Package') {
+            steps { dir('backend') { sh 'mvn -B package -DskipTests' } }
         }
         stage('Build images') {
             steps {
-                sh 'docker compose build'
+                sh '''
+                    docker build -t $DH_USR/backend:$BUILD_NUMBER  -t $DH_USR/backend:latest  backend
+                    docker build -t $DH_USR/frontend:$BUILD_NUMBER -t $DH_USR/frontend:latest frontend
+                '''
             }
         }
-        stage('Deploy') {
-            steps {
-                sh 'docker compose up -d'
-            }
-        }
-        stage('Verify') {
+        stage('Push Docker Hub') {
             steps {
                 sh '''
-                    for i in $(seq 1 30); do
-                      curl -sf http://localhost:8081/projet/all && exit 0
-                      sleep 5
-                    done
-                    exit 1
+                    echo "$DH_PSW" | docker login -u "$DH_USR" --password-stdin
+                    docker push $DH_USR/backend:$BUILD_NUMBER
+                    docker push $DH_USR/backend:latest
+                    docker push $DH_USR/frontend:$BUILD_NUMBER
+                    docker push $DH_USR/frontend:latest
                 '''
             }
         }
     }
 
     post {
-        failure {
-            sh 'docker compose logs --tail=50 || true'
-        }
+        always { sh 'docker logout || true' }
     }
 }
